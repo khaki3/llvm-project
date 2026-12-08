@@ -484,3 +484,56 @@ module {
     return
   }
 }
+
+// -----
+
+// The update returns its result through a temporary. The call and the load
+// stay in the cmpxchg loop, in order; the temporary is allocated before it.
+
+// CHECK-LABEL: llvm.func @update_result_through_memory
+// CHECK: llvm.alloca
+// CHECK: llvm.br ^bb1
+// CHECK: ^bb1(%[[LOOP_ARG:.*]]: i32):
+// CHECK: llvm.call @div(%{{.*}}, %{{.*}}, %{{.*}}, %[[LOOP_ARG]], %{{.*}})
+// CHECK: %[[NEW:.*]] = llvm.load %{{.*}} : !llvm.ptr -> i32
+// CHECK: llvm.cmpxchg %{{.*}}, %[[LOOP_ARG]], %[[NEW]] acq_rel monotonic : !llvm.ptr, i32
+
+module {
+  func.func private @div(memref<i32>, i32, i32)
+  func.func @update_result_through_memory(%x: memref<i32>, %val: i32) {
+    acc.atomic.update %x : memref<i32> {
+    ^bb0(%arg: i32):
+      %tmp = memref.alloca() : memref<i32>
+      func.call @div(%tmp, %arg, %val) : (memref<i32>, i32, i32) -> ()
+      %0 = memref.load %tmp[] : memref<i32>
+      acc.yield %0 : i32
+    }
+    return
+  }
+}
+
+// -----
+
+// A call that does not depend on the updated value is hoisted with the load
+// after it, so the update is still an atomicrmw.
+
+// CHECK-LABEL: llvm.func @update_independent_call
+// CHECK: llvm.call @get
+// CHECK: %[[V:.*]] = llvm.load %{{.*}} : !llvm.ptr -> i32
+// CHECK: llvm.atomicrmw add %{{.*}}, %[[V]] monotonic : !llvm.ptr, i32
+// CHECK-NOT: llvm.cmpxchg
+
+module {
+  func.func private @get(memref<i32>)
+  func.func @update_independent_call(%x: memref<i32>) {
+    acc.atomic.update %x : memref<i32> {
+    ^bb0(%arg: i32):
+      %tmp = memref.alloca() : memref<i32>
+      func.call @get(%tmp) : (memref<i32>) -> ()
+      %v = memref.load %tmp[] : memref<i32>
+      %0 = arith.addi %arg, %v : i32
+      acc.yield %0 : i32
+    }
+    return
+  }
+}

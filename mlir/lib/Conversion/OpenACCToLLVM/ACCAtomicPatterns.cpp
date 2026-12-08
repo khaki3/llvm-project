@@ -680,18 +680,30 @@ LogicalResult ACCAtomicOpConversion<AtomicUpdateOp>::matchAndRewrite(
   Block &updateBlock = update.getRegion().front();
   Value updateArgument = updateBlock.getArgument(0);
 
-  // Collect operations that depend on the update argument.
+  // Collect operations that depend on the update argument. SSA uses do not
+  // order memory accesses: once a dependent operation writes memory, e.g. a
+  // call returning its result through a temporary, later accesses depend too.
   std::set<Operation *> dependents;
   SmallVector<Value> worklist;
   worklist.push_back(updateArgument);
-  while (!worklist.empty()) {
-    Value value = worklist.back();
-    worklist.pop_back();
-    for (OpOperand &use : value.getUses()) {
-      Operation *useOp = use.getOwner();
-      dependents.insert(useOp);
-      if (useOp->getNumResults() == 1)
-        worklist.push_back(useOp->getResult(0));
+  auto addDependent = [&](Operation *op) {
+    if (dependents.insert(op).second && op->getNumResults() == 1)
+      worklist.push_back(op->getResult(0));
+  };
+  bool changed = true;
+  while (changed) {
+    while (!worklist.empty())
+      for (OpOperand &use : worklist.pop_back_val().getUses())
+        addDependent(use.getOwner());
+    changed = false;
+    bool afterWrite = false;
+    for (Operation &op : updateBlock.without_terminator()) {
+      if (dependents.count(&op)) {
+        afterWrite |= mightHaveEffect<MemoryEffects::Write>(&op);
+      } else if (afterWrite && !isMemoryEffectFree(&op)) {
+        addDependent(&op);
+        changed = true;
+      }
     }
   }
 
